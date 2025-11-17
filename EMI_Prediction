@@ -1,0 +1,227 @@
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+import json
+
+
+NUMERIC_COLS = [
+'age','monthly_salary','years_of_employment','monthly_rent','family_size','dependents',
+'school_fees','college_fees','travel_expenses','groceries_utilities','other_monthly_expenses',
+'existing_loans','current_emi_amount','credit_score','bank_balance','emergency_fund',
+'requested_amount','requested_tenure'
+]
+
+
+CATEGORICAL_COLS = ['gender','marital_status','education','employment_type','company_type','house_type','emi_scenario']
+
+
+
+
+def load_data(path='data/EMI_dataset.csv', nrows=None):
+df = pd.read_csv(path, nrows=nrows)
+return df
+
+
+
+
+def basic_cleaning(df: pd.DataFrame) -> pd.DataFrame:
+# Trim whitespace
+df = df.copy()
+for c in df.select_dtypes(include=['object']).columns:
+df[c] = df[c].astype(str).str.strip()
+
+
+# Fill numeric missing values with median
+for col in NUMERIC_COLS:
+if col in df.columns:
+df[col] = pd.to_numeric(df[col], errors='coerce')
+df[col] = df[col].fillna(df[col].median())
+
+
+# Fill categorical with mode
+for col in CATEGORICAL_COLS:
+if col in df.columns:
+df[col] = df[col].fillna(df[col].mode().iloc[0])
+
+
+# Deduplicate
+df = df.drop_duplicates()
+
+
+return df
+
+
+def validate_schema(df: pd.DataFrame) -> dict:
+# returns a quick data quality report
+report = {}
+report['rows'] = len(df)
+report['cols'] = len(df.columns)
+report['missing_perc'] = (df.isnull().sum() / len(df)).to_dict()
+# simple ranges
+numeric_ranges = {}
+for c in df.select_dtypes(include=[np.number]).columns:
+numeric_ranges[c] = {'min': df[c].min(), 'max': df[c].max(), 'mean': float(df[c].mean())}
+report['numeric_ranges'] = numeric_ranges
+return report
+
+
+# src/features.py
+import pandas as pd
+import numpy as np
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+
+
+NUMERIC = [
+'monthly_salary','years_of_employment','monthly_rent','family_size','dependents',
+'school_fees','college_fees','travel_expenses','groceries_utilities','other_monthly_expenses',
+'existing_loans','current_emi_amount','credit_score','bank_balance','emergency_fund','requested_amount','requested_tenure'
+]
+CAT = ['gender','marital_status','education','employment_type','company_type','house_type','emi_scenario']
+
+
+
+
+def add_derived_features(df: pd.DataFrame) -> pd.DataFrame:
+df = df.copy()
+# debt-to-income: (current_emi_amount + other obligations) / monthly_salary
+df['monthly_obligations'] = df[['current_emi_amount','school_fees','college_fees','travel_expenses','groceries_utilities','other_monthly_expenses']].sum(axis=1)
+df['debt_to_income'] = (df['monthly_obligations'] + df['existing_loans']) / (df['monthly_salary'].replace(0,1))
+# affordability ratio = (monthly_salary - monthly_obligations) / requested_amount_proportion
+df['available_for_emi'] = df['monthly_salary'] - df['monthly_obligations']
+df['affordability_ratio'] = df['available_for_emi'] / (df['requested_amount'].replace(0,1))
+# emergency cover months
+df['emergency_months'] = df['emergency_fund'] / (df['monthly_salary'].replace(0,1))
+# normalize credit score to 0-1
+df['credit_score_norm'] = (df['credit_score'] - 300) / (850 - 300)
+# stability score
+df['employment_stability'] = np.log1p(df['years_of_employment'])
+return df
+
+
+
+
+def build_preprocessor():
+numeric_transformer = Pipeline(steps=[
+('scaler', StandardScaler())
+])
+categorical_transformer = Pipeline(steps=[
+('ohe', OneHotEncoder(handle_unknown='ignore', sparse=False))
+])
+preprocessor = ColumnTransformer(
+transformers=[
+('num', numeric_transformer, NUMERIC + ['debt_to_income','available_for_emi','affordability_ratio','emergency_months','credit_score_norm','employment_stability']),
+('cat', categorical_transformer, CAT)
+], remainder='drop'
+)
+return preprocessor
+
+
+
+
+if __name__ == '__main__':
+import pandas as pd
+df = pd.read_csv('../data/EMI_dataset.csv')
+df = add_derived_features(df)
+print(df.columns)
+
+# src/models.py
+acc = accuracy_score(y_val, preds)
+prec = precision_score(y_val, preds, average='weighted', zero_division=0)
+rec = recall_score(y_val, preds, average='weighted', zero_division=0)
+f1 = f1_score(y_val, preds, average='weighted', zero_division=0)
+
+
+with mlflow.start_run(run_name=f'classifier_{name}'):
+mlflow.log_param('model', name)
+mlflow.log_metric('val_auc', auc)
+mlflow.log_metric('val_acc', acc)
+mlflow.log_metric('val_precision', prec)
+mlflow.log_metric('val_recall', rec)
+mlflow.log_metric('val_f1', f1)
+# save pipeline as artifact
+model_path = f'models/{name}_clf.pkl'
+os.makedirs('models', exist_ok=True)
+joblib.dump(pipe, model_path)
+mlflow.log_artifact(model_path)
+
+
+if auc > best_auc:
+best_auc = auc
+best = (name, pipe)
+return best
+
+
+
+
+def train_regression(X_train, y_train, X_val, y_val, preprocessor, tracking_uri=None, experiment_name='EMI_Regression'):
+if tracking_uri:
+mlflow.set_tracking_uri(tracking_uri)
+mlflow.set_experiment(experiment_name)
+
+
+models = {
+'linreg': LinearRegression(),
+'rf': RandomForestRegressor(n_estimators=100),
+'xgb': XGBRegressor()
+}
+best = None
+best_rmse = 1e12
+for name, model in models.items():
+pipe = Pipeline([('pre', preprocessor), ('reg', model)])
+pipe.fit(X_train, y_train)
+preds = pipe.predict(X_val)
+rmse = mean_squared_error(y_val, preds, squared=False)
+mae = mean_absolute_error(y_val, preds)
+r2 = r2_score(y_val, preds)
+
+
+with mlflow.start_run(run_name=f'regressor_{name}'):
+mlflow.log_param('model', name)
+mlflow.log_metric('val_rmse', rmse)
+mlflow.log_metric('val_mae', mae)
+mlflow.log_metric('val_r2', r2)
+# save pipeline
+model_path = f'models/{name}_reg.pkl'
+os.makedirs('models', exist_ok=True)
+joblib.dump(pipe, model_path)
+mlflow.log_artifact(model_path)
+
+
+if rmse < best_rmse:
+best_rmse = rmse
+best = (name, pipe)
+return best
+
+
+
+
+if __name__ == '__main__':
+print('Run train scripts from top-level training script')
+
+# src/mlflow_setup.py
+import mlflow
+import os
+
+
+
+
+def configure_mlflow(local=True, tracking_uri=None):
+if local:
+# local file store
+store = os.path.abspath('mlruns')
+mlflow.set_tracking_uri(f'file://{store}')
+elif tracking_uri:
+mlflow.set_tracking_uri(tracking_uri)
+else:
+raise ValueError('Specify location')
+
+
+
+
+if __name__ == '__main__':
+configure_mlflow()
+print('Configured MLflow with local mlruns folder')
+
+print(json.dumps(report, indent=2))
